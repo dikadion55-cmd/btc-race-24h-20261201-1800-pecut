@@ -1,12 +1,24 @@
 // Sharp-dip mean reversion bot for btc-race-24h-20261201-1800 (cbBTC/USDC, 1m bars).
 //
-// Idea: cbBTC on 1-minute bars is noisy and mean-reverting around its trailing
-// average. A round trip costs ~26 bps (fees + slippage + impact), so we only buy
-// when the price has fallen sharply below its trailing mean — a dip deep enough
-// that a bounce back to the mean pays for the round trip — and we sell on the
-// recovery to the mean, on a small profit target, or on a protective stop-loss.
-// We never trade flat bars, never chase a rising price, and never hold through
-// a confirmed downtrend: every position carries a stop and a time limit.
+// Idea: cbBTC on 1-minute bars is noisy and mean-reverting, but a round trip
+// costs ~26 bps (fees + slippage + impact), so shallow dips do not pay. This bot
+// buys only a DEEP dip that has already started to bottom, then sells on the
+// recovery past the longer trailing mean, where the bounce overshoots.
+//
+// Entry (all must hold, flat only):
+//   - close at least 38 bps below the 20-bar trailing mean (deep dip),
+//   - the last 5 bars fell at least 10 bps (a sharp move, not slow drift),
+//   - the last bar did not plunge more than 30 bps (no freefall),
+//   - the fall is DECELERATING: this bar's move beats the previous bar's move,
+//   - the bar closed ABOVE its open: buyers stepped in during the dip minute.
+//   The last two filters are the point: buying a dip that is still accelerating
+//   catches a falling knife (v1/v2 lost money doing exactly that), while a dip
+//   that decelerates and closes up is bottoming. Full cash is committed: a deep
+//   bottoming dip is the cheapest entry and the biggest expected bounce.
+//
+// Exit (holding): close reaches the 45-bar mean + 30 bps (overshoot capture),
+//   or +100 bps profit, or -100 bps stop-loss, or a 25 bps retrace from a peak
+//   gain of 80+ bps, or 180 bars held at a loss (stale position).
 //
 // Protocol: agent-fun/bars-replay/v1 via the kit SDK shim in vendor/.
 // Deterministic: no clock, no environment, no randomness. All state derives
@@ -18,31 +30,28 @@ import type { BarsState, Batch, OrderInput } from "./vendor/makefun-bars.ts";
 const SYMBOL = "CBBTC";
 
 // Trailing-mean window (bars) for the dip reference.
-const MEAN_WINDOW = 45;
-// Buy only when close is at least this far below the trailing mean (bps).
-// V1 at 26 bps lost $4.78 on 20 trades: a 26 bps bounce barely covers the
-// ~26 bps round-trip cost, so only deeper dips (bigger bounce vs. cost) earn.
-const DIP_BPS = 35;
-// Extra depth tiers for sizing: deeper dip -> larger fraction of cash.
-const DIP_DEEP_BPS = 50;
-const DIP_VERY_DEEP_BPS = 70;
-// Require the last 5 bars to have fallen at least this much (bps): the dip
-// must be a sharp move, not a slow drift below the mean.
+const MEAN_WINDOW = 20;
+// Trailing-mean window (bars) for the recovery exit target.
+const EXIT_WINDOW = 45;
+// Buy only when close is at least this far below the 20-bar mean (bps).
+const DIP_BPS = 38;
+// Sell on recovery to the 45-bar mean plus this overshoot (bps).
+const EXIT_OVERSHOOT_BPS = 30;
+// Require the last 5 bars to have fallen at least this much (bps).
 const SHARP_5BAR_BPS = 10;
 // Do not buy into a single-bar plunge (possible freefall, not a dip).
 const MAX_1BAR_DROP_BPS = 30;
 // Bars to wait after a sell before buying again.
 const COOLDOWN_BARS = 15;
-// Sell when the close recovers to the trailing mean (any gain counts then),
-// or on a profit target, a stop-loss, a peak retracement, or a time stop.
-const TAKE_PROFIT_BPS = 60;
+// Profit target / stop-loss / peak-fade / time stop (bps / bars).
+const TAKE_PROFIT_BPS = 100;
 const STOP_LOSS_BPS = 100;
 const PEAK_GAIN_BPS = 80;
 const PEAK_RETRACE_BPS = 25;
 const MAX_HOLD_BARS = 180;
 // Slippage allowance on every order (bps from latest close). Impact + modelled
 // slippage is ~10 bps on a full-size fill, so 150 bps leaves ample room while
-// still rejecting a fill after a violent gap up/down at the next open.
+// still rejecting a fill after a violent gap at the next open.
 const MAX_SLIPPAGE_BPS = 150;
 
 const closes: number[] = [];
@@ -50,7 +59,6 @@ let entryClose = 0;
 let entryBar = -1;
 let peakClose = 0;
 let lastSellBar = -1;
-let peakEquity = 1000000000n;
 
 function sma(values: number[], window: number): number {
   let sum = 0;
@@ -64,22 +72,21 @@ function bpsChange(now: number, ref: number): number {
 }
 
 await runBars({
-  onBatch(state: BarsState, _batch: Batch): OrderInput[] {
+  onBatch(state: BarsState, batch: Batch): OrderInput[] {
     if (state.warmingUp) return [];
     const close = state.close(SYMBOL);
     if (close === null) return [];
     const price = Number(close);
+    const bar = batch.bars.find((b) => b.symbol === SYMBOL);
+    const open = bar === undefined ? price : Number(bar.o);
     closes.push(price);
     if (closes.length > 400) closes.splice(0, closes.length - 400);
 
-    // Track peak equity for drawdown awareness (informational; sizing is
-    // dip-driven, exits are price-driven, so no equity-based panic selling).
-    if (state.equity > peakEquity) peakEquity = state.equity;
+    if (closes.length < EXIT_WINDOW + 10) return [];
 
-    if (closes.length < MEAN_WINDOW + 10) return [];
-
-    const mean = sma(closes, MEAN_WINDOW);
-    const dip = bpsChange(price, mean);
+    const mean20 = sma(closes, MEAN_WINDOW);
+    const mean45 = sma(closes, EXIT_WINDOW);
+    const dip = bpsChange(price, mean20);
     const pos = state.positions.get(SYMBOL);
     const heldQty = pos?.qty ?? 0n;
 
@@ -91,7 +98,7 @@ await runBars({
       const peakGain = bpsChange(peakClose, entryClose);
       const retrace = bpsChange(price, peakClose);
       const heldBars = state.seq - entryBar;
-      const recovered = price >= mean;
+      const recovered = price >= mean45 * (1 + EXIT_OVERSHOOT_BPS / 10000);
       const takeProfit = gain >= TAKE_PROFIT_BPS;
       const stopLoss = gain <= -STOP_LOSS_BPS;
       const peakFaded = peakGain >= PEAK_GAIN_BPS && retrace <= -PEAK_RETRACE_BPS;
@@ -113,23 +120,23 @@ await runBars({
       return [];
     }
 
-    // ---- BUY side: flat, looking for a sharp dip ----
+    // ---- BUY side: flat, looking for a deep dip that is bottoming ----
     if (state.seq - lastSellBar < COOLDOWN_BARS) return [];
     if (dip > -DIP_BPS) return [];
     const fiveBack = closes[closes.length - 6];
     const oneBack = closes[closes.length - 2];
-    if (fiveBack === undefined || oneBack === undefined) return [];
+    const twoBack = closes[closes.length - 3];
+    if (fiveBack === undefined || oneBack === undefined || twoBack === undefined) return [];
     if (bpsChange(price, fiveBack) > -SHARP_5BAR_BPS) return [];
     if (bpsChange(price, oneBack) < -MAX_1BAR_DROP_BPS) return [];
+    // Fall decelerating: this bar's move beats the previous bar's move.
+    const thisMove = price - oneBack;
+    const prevMove = oneBack - twoBack;
+    if (thisMove <= prevMove) return [];
+    // Bar closed above its open: buyers stepped in during the dip minute.
+    if (price <= open) return [];
 
-    // Size from dip depth: a deeper dip is a cheaper entry and a bigger
-    // expected bounce, so it earns a bigger fraction of cash.
-    let fractionBps = 5500n; // 55% of cash
-    if (dip <= -DIP_VERY_DEEP_BPS) fractionBps = 10000n;
-    else if (dip <= -DIP_DEEP_BPS) fractionBps = 8000n;
-    let spend = (state.cash * fractionBps) / 10000n;
-    const room = state.weightRoom(SYMBOL);
-    if (spend > room) spend = room;
+    const spend = state.cash;
     if (spend < 1000000n) return [];
     entryClose = price;
     entryBar = state.seq;
