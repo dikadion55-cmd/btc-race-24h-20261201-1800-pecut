@@ -20,10 +20,12 @@ const SYMBOL = "CBBTC";
 // Trailing-mean window (bars) for the dip reference.
 const MEAN_WINDOW = 45;
 // Buy only when close is at least this far below the trailing mean (bps).
-const DIP_BPS = 26;
+// V1 at 26 bps lost $4.78 on 20 trades: a 26 bps bounce barely covers the
+// ~26 bps round-trip cost, so only deeper dips (bigger bounce vs. cost) earn.
+const DIP_BPS = 35;
 // Extra depth tiers for sizing: deeper dip -> larger fraction of cash.
-const DIP_DEEP_BPS = 42;
-const DIP_VERY_DEEP_BPS = 60;
+const DIP_DEEP_BPS = 50;
+const DIP_VERY_DEEP_BPS = 70;
 // Require the last 5 bars to have fallen at least this much (bps): the dip
 // must be a sharp move, not a slow drift below the mean.
 const SHARP_5BAR_BPS = 10;
@@ -33,9 +35,9 @@ const MAX_1BAR_DROP_BPS = 30;
 const COOLDOWN_BARS = 15;
 // Sell when the close recovers to the trailing mean (any gain counts then),
 // or on a profit target, a stop-loss, a peak retracement, or a time stop.
-const TAKE_PROFIT_BPS = 45;
-const STOP_LOSS_BPS = 70;
-const PEAK_GAIN_BPS = 60;
+const TAKE_PROFIT_BPS = 60;
+const STOP_LOSS_BPS = 100;
+const PEAK_GAIN_BPS = 80;
 const PEAK_RETRACE_BPS = 25;
 const MAX_HOLD_BARS = 180;
 // Slippage allowance on every order (bps from latest close). Impact + modelled
